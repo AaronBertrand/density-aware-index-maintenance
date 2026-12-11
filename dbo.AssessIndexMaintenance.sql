@@ -1,3 +1,7 @@
+SET ANSI_NULLS ON;
+SET QUOTED_IDENTIFIER ON;
+GO
+
 CREATE OR ALTER PROCEDURE dbo.AssessIndexMaintenance
   @DBName                 sysname,
   @MinLeafPages           bigint = 1000, /* collection budget */
@@ -7,8 +11,7 @@ CREATE OR ALTER PROCEDURE dbo.AssessIndexMaintenance
   @IndexName              sysname      = NULL, 
   @TargetDensity          decimal(5,2) = 95.00,     /* hypothetical  */
   @ScanMode               varchar(8)   = 'SAMPLED', /* or DETAILED   */
-  @OutputMode             int = 0, /* 0: results, 1: consume         */
-  @ActionOnly             bit = 0, /* 1: suppress diagnostic results */
+  @OutputMode             int = 0, /* 0: all, 1: consume, 2: review */
   @IncludePhysicalStats   bit = 1, /* 0: skip physical inspection    */
   @AllowReadableSecondary bit = 0  /* 1: allow secondary inspection  */
 AS
@@ -74,7 +77,6 @@ BEGIN;
      OR @AllowReadableSecondary IS NULL
      OR @OutputMode IS NULL
      OR @OutputMode NOT IN (0, 1, 2)
-     OR @ActionOnly IS NULL
   BEGIN;
     THROW 50202, 'Invalid assessment parameters.', 1;
   END;
@@ -410,7 +412,7 @@ BEGIN;
          Startup is context, not a counter epoch.
     */
     + N'
-    IF @OutputMode = 0 AND @ActionOnly = 0
+    IF @OutputMode = 0
     BEGIN;
       SELECT ServerName   = @@SERVERNAME,
              DatabaseName = DB_NAME(),
@@ -454,7 +456,7 @@ BEGIN;
          No maintenance commands or fragmentation/density thresholds.
     */
     + N'
-    IF @OutputMode = 0 AND @ActionOnly = 0
+    IF @OutputMode = 0
     BEGIN;
       SELECT ServerName   = @@SERVERNAME,
              DatabaseName = DB_NAME(),
@@ -606,7 +608,7 @@ BEGIN;
        AND (@SchemaName IS NULL OR s.[name] = @SchemaName)
        AND (@TableName IS NULL OR t.[name] = @TableName);
 
-    IF @OutputMode = 0 AND @ActionOnly = 0
+    IF @OutputMode = 0
     BEGIN;
       SELECT * 
         FROM #AIMStats
@@ -616,6 +618,12 @@ BEGIN;
                 StatsName;
     END;
     
+    '/*
+      Screening thresholds identify opportunities for review, not
+      maintenance commands. Use the same absolute savings threshold
+      for reserve-aware savings and additional fill factor savings.
+    */
+    + N'
     DECLARE @MinPotentialMiB         decimal(19,2) = 128,
             @MinFragmentationPct     decimal(5,2)  = 30,
             @MinStatsModifications   bigint        = 1000,
@@ -627,6 +635,11 @@ BEGIN;
       SELECT a.*,
              DensityCandidate = CASE
                WHEN a.ReservePotentialLeafPages / 128.0
+                    >= @MinPotentialMiB
+               THEN 1 ELSE 0 END,
+             FillFactorCandidate = CASE
+               WHEN (a.PotentialLeafPages
+                     - a.ReservePotentialLeafPages) / 128.0
                     >= @MinPotentialMiB
                THEN 1 ELSE 0 END,
              FragmentationCandidate = CASE
@@ -672,6 +685,37 @@ BEGIN;
         FROM IndexCandidates
        WHERE DensityCandidate = 1
           OR FragmentationCandidate = 1
+
+      UNION ALL
+
+      SELECT SchemaName,
+             TableName,
+             ObjectName = IndexName,
+             ObjectType = ''INDEX'',
+             partition_number,
+             [Action] = ''REVIEW FILL FACTOR'',
+             Reason = ''Additional savings above fill factor'',
+             [FillFactor],
+             Density = CONVERT(decimal(6,2), Density),
+             Fragmentation = CONVERT(decimal(6,2),
+                Fragmentation),
+             PotentialMiB = CONVERT(decimal(19,2),
+                (PotentialLeafPages - ReservePotentialLeafPages)
+                / 128.0),
+             PotentialReductionPct = CONVERT(decimal(6,2),
+                100.0 * (PotentialLeafPages - ReservePotentialLeafPages)
+                / NULLIF(LeafPages, 0)),
+             UsageRowPresent,
+             range_scan_count,
+             StatsModifications,
+             StatsModificationPct = CONVERT(decimal(28,2),
+                100.0 * StatsModifications
+                / NULLIF(StatsRows, 0)),
+             StatsNoRecompute,
+             [object_id],
+             IndexOrStatsID = index_id
+        FROM IndexCandidates
+       WHERE FillFactorCandidate = 1
 
       UNION ALL
 
@@ -772,7 +816,8 @@ BEGIN;
                 SchemaName, 
                 TableName, 
                 ObjectName,
-                partition_number;
+                partition_number,
+                [Action];
     END;';
 
 
@@ -797,8 +842,7 @@ BEGIN;
          @ScanMode               varchar(8),
          @AllowReadableSecondary bit, 
          @IncludePhysicalStats   bit,
-         @OutputMode             int,
-         @ActionOnly             bit',
+         @OutputMode             int',
          @DatabaseID,
          @MinLeafPages,
          @MaxPartitions,
@@ -809,6 +853,6 @@ BEGIN;
          @ScanMode,
          @AllowReadableSecondary,
          @IncludePhysicalStats,
-         @OutputMode,
-         @ActionOnly;
+         @OutputMode;
 END;
+GO
