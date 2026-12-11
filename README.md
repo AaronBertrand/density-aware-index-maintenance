@@ -12,7 +12,7 @@ It does not reorganize or rebuild indexes, update statistics, flush caches, or e
 
 You don't need to reproduce the experiments behind this approach to use the procedure. Start with one of your own databases and see what it tells you.
 
-1. Download [`AssessIndexMaintenance.sql`](AssessIndexMaintenance.sql).
+1. Download [`AssessIndexMaintenance.sql`](dbo.AssessIndexMaintenance.sql).
 2. Review the script and install it in a writable administrative database of your choice (for example, `DBMaintenance`). If the script contains a `USE` statement, change it to the desired installation database before running it.
 3. Run the following in autocommit mode, substituting your database names:
 
