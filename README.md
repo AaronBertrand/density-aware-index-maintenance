@@ -1,4 +1,4 @@
-# Density Aware Index Maintenance
+# Density-Aware Index Maintenance
 
 **Assess the potential benefit of index maintenance before spending resources on it.**
 
@@ -12,8 +12,8 @@ It does not reorganize or rebuild indexes, update statistics, flush caches, or e
 
 You don't need to reproduce the experiments behind this approach to use the procedure. Start with one of your own databases and see what it tells you.
 
-1. Download [`AssessIndexMaintenance.sql`](dbo.AssessIndexMaintenance.sql).
-2. Review the script and install it in a writable administrative database of your choice (for example, `DBMaintenance`). If the script contains a `USE` statement, change it to the desired installation database before running it.
+1. Download [`dbo.AssessIndexMaintenance.sql`](dbo.AssessIndexMaintenance.sql).
+2. Review the script and install it in a writable administrative database of your choice (for example, `DBMaintenance`). Run the script in that database; it does not select an installation database for you.
 3. Run the following in autocommit mode, substituting your database names:
 
 ```sql
@@ -33,10 +33,10 @@ By default, it selects the 100 largest eligible index partitions with at least 1
 ```sql
 EXEC DBMaintenance.dbo.AssessIndexMaintenance
     @DBName = N'YourDatabase',
-    @ActionOnly = 1;
+    @OutputMode = 2;
 ```
 
-This returns just the review candidates. It suppresses the three diagnostic result sets, but does not bypass the work required to identify candidates.
+This returns just the review candidates. It suppresses the three diagnostic result sets, but does not bypass the work required to identify candidates. For a first assessment, use the default mode to verify collection coverage and examine the detailed results.
 
 ### Assess a specific table or index
 
@@ -58,7 +58,7 @@ EXEC DBMaintenance.dbo.AssessIndexMaintenance
     @IncludePhysicalStats = 0;
 ```
 
-This collects metadata, workload counters, and statistics properties without invoking `sys.dm_db_index_physical_stats`. Measured density, fragmentation, and potential page savings are unavailable. The index review rules cannot identify physical candidates without those measurements, but statistics review candidates can still be returned.
+This collects metadata, workload counters, and statistics properties without invoking `sys.dm_db_index_physical_stats`. Measured density, fragmentation, and potential page savings are unavailable. Neither index maintenance nor fill factor review candidates can be identified by the current screening rules without those measurements, but statistics review candidates can still be returned.
 
 For a broader metadata and workload assessment, specify `@MinLeafPages = 1` and `@MaxPartitions = NULL`. This includes all eligible nonempty index partitions with at least one metadata leaf page, not every type of index or every database object.
 
@@ -96,7 +96,7 @@ By default, the procedure returns four result sets:
 |---|---|
 | Large `PotentialLeafMiB` and substantial scan activity | Investigate whether fewer pages would materially reduce workload resource consumption. |
 | Large `ReservePotentialLeafMiB` | Consider reorganizing or rebuilding while retaining the existing fill factor, if benefits justify the cost. |
-| Large `AdditionalPotentialMiB` | Review the existing fill factor and whether the workload uses the reserved space. |
+| Large `AdditionalPotentialMiB` or `REVIEW FILL FACTOR` | Review the existing fill factor and whether the workload uses the reserved space. |
 | High fragmentation but little density improvement available | Investigate whether fragmentation is causing inefficient physical I/O. |
 | Low density and frequent modifications throughout the key range | Determine whether reserved free space is beneficial before removing it. |
 | Significant `StatsModifications` or `StatsModificationPct` | Investigate cardinality estimates and whether updating statistics alone would help. |
@@ -110,15 +110,25 @@ These are investigation guidelines, not automatic maintenance rules. In particul
 
 The initial implementation uses the following **screening criteria**. These are fixed in the current procedure, not public parameters.
 
-| Candidate | Screening criteria |
+| Action | Screening criteria |
 |---|---|
-| Density | At least 128 MiB of estimated reserve-aware leaf space savings. |
-| Fragmentation | At least 30% logical fragmentation and a positive `range_scan_count`. |
-| Statistics | At least 1,000 modifications, plus at least one of: 5% modifications, 100,000 modifications, or zero rows in the statistics properties. Temporary statistics are excluded from this candidate list. |
+| `REVIEW INDEX MAINTENANCE` | At least 128 MiB of estimated reserve-aware leaf space savings, **or** at least 30% logical fragmentation with a positive `range_scan_count`. |
+| `REVIEW FILL FACTOR` | At least 128 MiB of additional estimated savings (`PotentialLeafPages - ReservePotentialLeafPages`, converted to MiB). |
+| `REVIEW STATISTICS UPDATE` | At least 1,000 modifications, plus at least one of: 5% modifications, 100,000 modifications, or zero rows in the statistics properties. Temporary statistics are excluded. |
 
-The action column reports `REVIEW INDEX MAINTENANCE` or `REVIEW STATISTICS UPDATE`. Neither label specifies a maintenance command. `PotentialMiB` and `PotentialReductionPct` in this list use the **reserve-aware** estimate, not the unrestricted estimate.
+The two index review criteria are evaluated per selected partition. One index partition can generate both index review actions, and its statistics may independently qualify for review. The list contains review candidates, not maintenance commands or a unique list of objects to maintain.
 
-An index with large savings available only by changing fill factor may not appear in this list. Review `AdditionalPotentialMiB` in the full index assessment for those opportunities. Also note that counters can reset or be unavailable, and a scan counter does not quantify the number of pages accessed.
+`PotentialMiB` and `PotentialReductionPct` depend on the action:
+
+| Action | Meaning of the potential savings columns |
+|---|---|
+| `REVIEW INDEX MAINTENANCE` | Estimated reserve-aware leaf space savings. |
+| `REVIEW FILL FACTOR` | The incremental savings above the reserve-aware estimate (the difference between the two packing scenarios). |
+| `REVIEW STATISTICS UPDATE` | `NULL`; physical page savings are not estimated for statistics updates. |
+
+Both percentages use the current measured leaf page count as the denominator. Use the detailed index assessment to see both packing scenarios together.
+
+A fill factor review does not imply that free space is unnecessary or that the fill factor should be increased. The rule identifies opportunities to investigate targeting higher density; it does not identify every index that might benefit from a lower fill factor. Consider insert patterns, row expansion, page splits, and the persistence of any maintenance benefits. Also note that counters can reset or be unavailable, and a scan counter does not quantify the number of pages accessed.
 
 The screening criteria are intended to reduce the amount of output to review; they are not replacements for traditional fragmentation-based maintenance thresholds.
 
@@ -145,7 +155,7 @@ For example, consider an index containing 1,000,000 leaf pages, at 70% density, 
 | Target density of 95% | 263,157 | 2,055.91 |
 | Reserve-aware target of 80% | 125,000 | 976.56 |
 
-The difference is approximately 1,079 MiB. Whether that additional space should be reclaimed depends on why it is free and whether the workload benefits from it.
+The difference is approximately 1,079 MiB. With the current screening criteria, this partition would qualify for both `REVIEW INDEX MAINTENANCE` and `REVIEW FILL FACTOR`. Whether that additional space should be reclaimed depends on why it is free and whether the workload benefits from it.
 
 The estimates are approximate. Fill factor is not the same as achievable density; actual packing depends on row size, compression, and page layout. Zero reserve-aware savings does not rule out useful physical maintenance. These are estimates of space within an index/database, not reductions in database file size or guarantees of memory or elapsed time savings.
 
@@ -161,12 +171,11 @@ The estimates are approximate. Fill factor is not the same as achievable density
 | `@IndexName` | `NULL` | Optional index name filter for the index assessment only. |
 | `@TargetDensity` | `95.00` | Hypothetical density used to estimate savings (greater than 0 and at most 100). Not a recommended fill factor or maintenance threshold. |
 | `@ScanMode` | `'SAMPLED'` | `SAMPLED` or `DETAILED`. Sampled inspection can fall back to detailed inspection for smaller indexes or partitions. |
-| `@OutputMode` | `0` | Normal interactive result sets. Mode `1` is reserved for caller integration using a pre-created `#AIMActionOutput` table. Mode `2` currently returns the candidate list only; prefer `@ActionOnly = 1` for interactive use. |
-| `@ActionOnly` | `0` | Set to `1` to suppress the three diagnostic result sets and return only review candidates in normal output mode. |
+| `@OutputMode` | `0` | `0`: all four result sets; `1`: append review candidates to a caller-created `#AIMActionOutput` table, with no result sets; `2`: return only review candidates. |
 | `@IncludePhysicalStats` | `1` | Set to `0` to skip physical inspection. Metadata, workload counters, and statistics are still collected within their respective scopes. |
 | `@AllowReadableSecondary` | `0` | Set to `1` to permit physical inspection on a readable AG secondary. Not required when physical inspection is disabled. |
 
-The initial wrapper integration contract is subject to change. For interactive use, leave `@OutputMode = 0`. The procedure should be executed outside explicit and implicit transactions.
+For interactive use, choose `@OutputMode = 0` or `2`. Mode `1` is intended for the future wrapper and requires the caller to create a compatible `#AIMActionOutput` table in the same session before execution. It appends rows and does not clear the caller's table. The integration contract is subject to change; a consumer must distinguish the action categories and consolidate overlapping review rows before selecting maintenance. Execute outside explicit and implicit transactions.
 
 ## Requirements and permissions
 
@@ -199,7 +208,7 @@ See the Microsoft documentation for [physical stats](https://learn.microsoft.com
 
 The objective is not to replace [Ola Hallengren's SQL Server Maintenance Solution](https://ola.hallengren.com/). `IndexOptimize` already provides a great deal of useful maintenance execution logic.
 
-The next step is to develop a wrapper that consumes the assessment and decides which indexes and statistics warrant attention, and what to ask `IndexOptimize` to do. That work will be covered separately, using real-world examples in addition to the controlled experiments behind this procedure.
+The next step is to develop a wrapper that consumes the assessment, consolidates potentially overlapping review candidates, and decides which indexes and statistics warrant attention and what to ask `IndexOptimize` to do. That work will be covered separately, using real-world examples in addition to the controlled experiments behind this procedure.
 
 ## Issues and feedback
 
@@ -211,3 +220,4 @@ Feedback and reproducible examples are welcome. When reporting an issue, include
 - Relevant, sanitized coverage and assessment results, and a minimal reproduction if possible.
 
 Please remove customer names, server/database names, sensitive filter definitions, and any other confidential information before posting results publicly.
+
