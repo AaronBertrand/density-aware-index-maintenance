@@ -2,6 +2,8 @@
 
 **Assess the potential benefit of index maintenance before spending resources on it.**
 
+Current procedure version: **0.1.1**.
+
 For years, index maintenance jobs have relied on logical fragmentation thresholds to decide when to reorganize or rebuild an index. Fragmentation is worth considering, but so are page density, fill factor, the workload accessing the index, and the currency of its statistics.
 
 `dbo.AssessIndexMaintenance` helps identify maintenance opportunities by bringing these measurements together. It estimates how many in-row leaf pages might be eliminated by improving density, accounts for the existing nominal fill factor, and assesses statistics independently of physical index characteristics.
@@ -25,6 +27,8 @@ You only need one installation per instance. The procedure executes in the conte
 
 By default, it selects the 100 largest eligible index partitions with at least 1,000 in-row leaf pages, using `SAMPLED` physical inspection. These are **collection limits, not maintenance thresholds**. The statistics report is not subject to these size or partition-count limits.
 
+The screening thresholds used to identify review candidates are also configurable. Changing them affects which objects appear in the condensed review list, not which partitions are inspected or how potential page savings are calculated.
+
 > [!IMPORTANT]
 > Physical inspection consumes CPU and I/O, can acquire locks, and can affect other workloads. Start with a small scope on a busy system. A limit of 100 partitions does not impose a limit on the number of pages read or the duration of collection.
 
@@ -37,6 +41,23 @@ EXEC DBMaintenance.dbo.AssessIndexMaintenance
 ```
 
 This returns just the review candidates. It suppresses the three diagnostic result sets, but does not bypass the work required to identify candidates. For a first assessment, use the default mode to verify collection coverage and examine the detailed results.
+
+### Customize the review criteria
+
+The default screening thresholds are starting points, not universal recommendations. You can override any combination of the five thresholds for an individual assessment without modifying the stored procedure:
+
+```sql
+EXEC DBMaintenance.dbo.AssessIndexMaintenance
+    @DBName                   = N'YourDatabase',
+    @OutputMode               = 2,
+    @MinPotentialMiB          = 32,
+    @MinFragmentationPct      = 50,
+    @MinStatsModifications    = 5000,
+    @MinStatsModificationPct  = 10,
+    @LargeStatsModifications  = 250000;
+```
+
+This example lowers the minimum potential space savings while raising the bar for fragmentation and statistics review candidates. The values are illustrative, not recommended settings. Omitted parameters retain their default values. You could also store different sets of thresholds in a configuration table and pass them to the procedure for individual databases or workloads.
 
 ### Assess a specific table or index
 
@@ -108,15 +129,15 @@ These are investigation guidelines, not automatic maintenance rules. In particul
 
 ### The review candidate result set
 
-The initial implementation uses the following **screening criteria**. These are fixed in the current procedure, not public parameters.
+The procedure uses the following configurable **screening criteria**. All five thresholds can be overridden through input parameters; see [Parameters](#parameters) for their default values. These criteria identify opportunities for review, not maintenance operations to perform.
 
 | Action | Screening criteria |
 |---|---|
-| `REVIEW INDEX MAINTENANCE` | At least 128 MiB of estimated reserve-aware leaf space savings, **or** at least 30% logical fragmentation with a positive `range_scan_count`. |
-| `REVIEW FILL FACTOR` | At least 128 MiB of additional estimated savings (`PotentialLeafPages - ReservePotentialLeafPages`, converted to MiB). |
-| `REVIEW STATISTICS UPDATE` | At least 1,000 modifications, plus at least one of: 5% modifications, 100,000 modifications, or zero rows in the statistics properties. Temporary statistics are excluded. |
+| `REVIEW INDEX MAINTENANCE` | Estimated reserve-aware leaf space savings of at least `@MinPotentialMiB`, **or** logical fragmentation of at least `@MinFragmentationPct` with a positive `range_scan_count`. |
+| `REVIEW FILL FACTOR` | Additional estimated savings of at least `@MinPotentialMiB` (`PotentialLeafPages - ReservePotentialLeafPages`, converted to MiB). |
+| `REVIEW STATISTICS UPDATE` | At least `@MinStatsModifications` modifications, **and** at least one of: a modification percentage of at least `@MinStatsModificationPct`, a modification count of at least `@LargeStatsModifications`, or zero rows in the statistics properties. Temporary statistics are excluded. |
 
-The two index review criteria are evaluated per selected partition. One index partition can generate both index review actions, and its statistics may independently qualify for review. The list contains review candidates, not maintenance commands or a unique list of objects to maintain.
+The physical maintenance and fill factor screening criteria are evaluated per selected partition, not per index. The same `@MinPotentialMiB` threshold applies separately to reserve-aware savings and additional potential fill factor savings. The absolute modification count threshold (`@LargeStatsModifications`) bypasses the percentage requirement, not the minimum modification count requirement. One index partition can generate both index review actions, and its statistics may independently qualify for review. The list contains review candidates, not maintenance commands or a unique list of objects to maintain.
 
 `PotentialMiB` and `PotentialReductionPct` depend on the action:
 
@@ -155,7 +176,7 @@ For example, consider an index containing 1,000,000 leaf pages, at 70% density, 
 | Target density of 95% | 263,157 | 2,055.91 |
 | Reserve-aware target of 80% | 125,000 | 976.56 |
 
-The difference is approximately 1,079 MiB. With the current screening criteria, this partition would qualify for both `REVIEW INDEX MAINTENANCE` and `REVIEW FILL FACTOR`. Whether that additional space should be reclaimed depends on why it is free and whether the workload benefits from it.
+The difference is approximately 1,079 MiB. With the default screening thresholds, this partition would qualify for both `REVIEW INDEX MAINTENANCE` and `REVIEW FILL FACTOR`. Whether that additional space should be reclaimed depends on why it is free and whether the workload benefits from it.
 
 The estimates are approximate. Fill factor is not the same as achievable density; actual packing depends on row size, compression, and page layout. Zero reserve-aware savings does not rule out useful physical maintenance. These are estimates of space within an index/database, not reductions in database file size or guarantees of memory or elapsed time savings.
 
@@ -174,6 +195,13 @@ The estimates are approximate. Fill factor is not the same as achievable density
 | `@OutputMode` | `0` | `0`: all four result sets; `1`: append review candidates to a caller-created `#AIMActionOutput` table, with no result sets; `2`: return only review candidates. |
 | `@IncludePhysicalStats` | `1` | Set to `0` to skip physical inspection. Metadata, workload counters, and statistics are still collected within their respective scopes. |
 | `@AllowReadableSecondary` | `0` | Set to `1` to permit physical inspection on a readable AG secondary. Not required when physical inspection is disabled. |
+| `@MinPotentialMiB` | `128` | Minimum estimated MiB savings per partition for density or fill factor review, applied separately to each estimate. |
+| `@MinFragmentationPct` | `30` | Minimum logical fragmentation percentage for review when range or table scans have been observed (`range_scan_count > 0`). |
+| `@MinStatsModifications` | `1000` | Minimum modification count required for any statistics review candidate. |
+| `@MinStatsModificationPct` | `5` | Modification percentage threshold for statistics review, relative to the row count at the last statistics update. |
+| `@LargeStatsModifications` | `100000` | Absolute modification count threshold for statistics review regardless of modification percentage, subject to `@MinStatsModifications`. |
+
+The parameters serve different purposes: collection limits and filters determine the scope of the assessment; `@TargetDensity` defines a hypothetical packing assumption; and the five screening thresholds determine which objects qualify for the review candidate list. None of these parameters instructs the procedure to perform maintenance.
 
 For interactive use, choose `@OutputMode = 0` or `2`. Mode `1` is intended for the future wrapper and requires the caller to create a compatible `#AIMActionOutput` table in the same session before execution. It appends rows and does not clear the caller's table. The integration contract is subject to change; a consumer must distinguish the action categories and consolidate overlapping review rows before selecting maintenance. Execute outside explicit and implicit transactions.
 
@@ -210,6 +238,18 @@ The objective is not to replace [Ola Hallengren's SQL Server Maintenance Solutio
 
 The next step is to develop a wrapper that consumes the assessment, consolidates potentially overlapping review candidates, and decides which indexes and statistics warrant attention and what to ask `IndexOptimize` to do. That work will be covered separately, using real-world examples in addition to the controlled experiments behind this procedure.
 
+## Version history
+
+### 0.1.1
+
+- Exposed the five previously internal screening thresholds as optional input parameters: `@MinPotentialMiB`, `@MinFragmentationPct`, `@MinStatsModifications`, `@MinStatsModificationPct`, and `@LargeStatsModifications`.
+- Retained the original default threshold values and candidate-selection logic. Existing calls retain their previous screening behavior when the new parameters are omitted.
+- Added documentation and an example demonstrating how to customize the review criteria.
+
+### 0.1.0
+
+- Initial version of `dbo.AssessIndexMaintenance`.
+
 ## Issues and feedback
 
 Feedback and reproducible examples are welcome. When reporting an issue, include:
@@ -220,4 +260,3 @@ Feedback and reproducible examples are welcome. When reporting an issue, include
 - Relevant, sanitized coverage and assessment results, and a minimal reproduction if possible.
 
 Please remove customer names, server/database names, sensitive filter definitions, and any other confidential information before posting results publicly.
-
