@@ -247,7 +247,9 @@ The next step is to develop a wrapper that consumes the assessment, consolidates
 - Exposed the five previously internal screening thresholds as optional input parameters: `@MinPotentialMiB`, `@MinFragmentationPct`, `@MinStatsModifications`, `@MinStatsModificationPct`, and `@LargeStatsModifications`.
 - Retained the original default threshold values and candidate-selection logic. Existing calls retain their previous screening behavior when the new parameters are omitted.
 - Added documentation and an example demonstrating how to customize the review criteria.
-
+- Added the effective screening thresholds to the collection coverage result set.
+- Reordered the existing input parameters to group database, schema, table, and index filters together. Callers should always use named parameters.
+  
 ### 0.1.0
 
 - Initial version of `dbo.AssessIndexMaintenance`.
