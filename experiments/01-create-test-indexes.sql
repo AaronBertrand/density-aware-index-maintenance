@@ -220,7 +220,7 @@ SELECT [table] = t.[name],
        avg_density = CONVERT(decimal(5,2),
                      ips.avg_page_space_used_in_percent),
        avg_fragment_size = CONVERT(decimal(19,2),
-                     ips.avg_fragment_size_in_pages, 
+                     ips.avg_fragment_size_in_pages), 
        leaf_mb     = CONVERT(decimal(19,2), 
                      ips.page_count / 128.0)
   FROM sys.tables AS t
