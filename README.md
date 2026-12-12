@@ -207,6 +207,8 @@ The parameters serve different purposes: collection limits and filters determine
 
 For interactive use, choose `@OutputMode = 0` or `2`. Mode `1` is intended for the future wrapper and requires the caller to create a compatible `#AIMActionOutput` table in the same session before execution. It appends rows and does not clear the caller's table. The integration contract is subject to change; a consumer must distinguish the action categories and consolidate overlapping review rows before selecting maintenance. Execute outside explicit and implicit transactions.
 
+`@LargeStatsModifications` must be greater than or equal to `@MinStatsModifications`. If you increase the latter beyond 100,000, you must also override the former.
+
 ## Requirements and permissions
 
 Designed for the SQL Server Database Engine. The supporting experiments were performed on SQL Server 2025; the procedure has not been certified here against every version or edition. The `CREATE OR ALTER PROCEDURE` deployment syntax requires SQL Server 2016 SP1 or later; that is a syntax floor, not a tested compatibility guarantee. Azure SQL Database and other SQL platforms are not currently documented deployment targets.
@@ -234,6 +236,12 @@ See the Microsoft documentation for [physical stats](https://learn.microsoft.com
 - Statistics modification counts concern changes to the leading statistics column, not necessarily distinct rows modified. Low sampling percentages or high modification counts do not prove inaccurate estimates. Incremental statistics are reported at the statistics-object level, not per partition. Temporary statistics are identified in the detailed statistics report.
 - The assessment is local to the specified instance. Readable secondary measurements and primary measurements may differ. Reassess before using older observations to make maintenance decisions.
 
+## Reproducing the experiments
+
+The scripts used in the supporting article are available in the [experiments](experiments/) folder, along with setup instructions, execution order, and guidance for reproducing the results.
+
+You do not need to run these experiments to use the assessment procedure. They are intended for dedicated test environments, not production systems.
+
 ## Where this is going
 
 The objective is not to replace [Ola Hallengren's SQL Server Maintenance Solution](https://ola.hallengren.com/). `IndexOptimize` already provides a great deal of useful maintenance execution logic.
@@ -245,7 +253,7 @@ The next step is to develop a wrapper that consumes the assessment, consolidates
 ### 0.1.1
 
 - Exposed the five previously internal screening thresholds as optional input parameters: `@MinPotentialMiB`, `@MinFragmentationPct`, `@MinStatsModifications`, `@MinStatsModificationPct`, and `@LargeStatsModifications`.
-- Retained the original default threshold values and candidate-selection logic. Existing calls retain their previous screening behavior when the new parameters are omitted.
+- Retained the original default threshold values and candidate-selection logic. Existing calls using named parameters retain their previous screening behavior when the new parameters are omitted.
 - Added documentation and an example demonstrating how to customize the review criteria.
 - Added the effective screening thresholds to the collection coverage result set.
 - Reordered the existing input parameters to group database, schema, table, and index filters together. Callers should always use named parameters.
@@ -259,7 +267,7 @@ The next step is to develop a wrapper that consumes the assessment, consolidates
 Feedback and reproducible examples are welcome. When reporting an issue, include:
 
 - SQL Server version, edition, and database compatibility level.
-- Procedure release or commit, parameters used, and the exact error message (if applicable).
+- Procedure version or GitHub commit, parameters used, and the exact error message (if applicable).
 - Whether the target is standalone, an AG primary, or a readable secondary, and whether physical inspection was enabled.
 - Relevant, sanitized coverage and assessment results, and a minimal reproduction if possible.
 
