@@ -3,21 +3,27 @@ SET QUOTED_IDENTIFIER ON;
 GO
 
 CREATE OR ALTER PROCEDURE dbo.AssessIndexMaintenance
-  @DBName                 sysname,
-  @MinLeafPages           bigint = 1000, /* collection budget */
-  @MaxPartitions          int    = 100,  /* NULL: all partitions */
-  @SchemaName             sysname      = NULL,
-  @TableName              sysname      = NULL,
-  @IndexName              sysname      = NULL, 
-  @TargetDensity          decimal(5,2) = 95.00,     /* hypothetical  */
-  @ScanMode               varchar(8)   = 'SAMPLED', /* or DETAILED   */
-  @OutputMode             int = 0, /* 0: all, 1: consume, 2: review */
-  @IncludePhysicalStats   bit = 1, /* 0: skip physical inspection    */
-  @AllowReadableSecondary bit = 0  /* 1: allow secondary inspection  */
+  @DBName                  sysname,
+  @SchemaName              sysname      = NULL,
+  @TableName               sysname      = NULL,
+  @IndexName               sysname      = NULL, 
+  @MinLeafPages            bigint = 1000,   /* collection "budget"   */
+  @MaxPartitions           int    = 100,    /* NULL = all partitions */
+  @TargetDensity           decimal(5,2) = 95.00,     /* hypothetical */
+  @ScanMode                varchar(8)   = 'SAMPLED', /* or DETAILED  */
+  @OutputMode              int = 0, /* 0: all, 1: consume, 2: review */
+  @IncludePhysicalStats    bit = 1, /* 0: skip physical inspection   */
+  @AllowReadableSecondary  bit = 0, /* 1: allow secondary inspection */
+  /* Review candidate screening thresholds */
+  @MinPotentialMiB         decimal(19,2) = 128,
+  @MinFragmentationPct     decimal(5,2)  = 30,
+  @MinStatsModifications   bigint        = 1000,
+  @MinStatsModificationPct decimal(28,2) = 5,
+  @LargeStatsModifications bigint        = 100000
 AS
 /*
   AssessIndexMaintenance
-  Version: 0.1.0
+  Version: 0.1.1
   Author:  Aaron Bertrand
 
   Source:
@@ -43,6 +49,17 @@ AS
   Assessment only: no index maintenance DDL, statistics updates,
   or cache flushes.
 
+  Collection limits determine which partitions are inspected. Target 
+  density is a hypothetical packing assumption.
+
+  Screening thresholds are configurable and determine which objects 
+  appear in the review candidate list. They do not determine whether 
+  maintenance is justified or which maintenance operation should be
+  performed.
+
+  Physical maintenance and fill factor screening thresholds apply 
+  per partition, not per index.
+  
   Physical inspection is a workload; scope the request and schedule
   appropriately.
   
@@ -52,7 +69,7 @@ AS
   
   Index statistics properties are index-wide, not per-partition
   incremental stats.
-  
+
   Counter reset lifetimes differ; server startup is context, not a
   counter epoch.
   
@@ -77,6 +94,16 @@ BEGIN;
      OR @AllowReadableSecondary IS NULL
      OR @OutputMode IS NULL
      OR @OutputMode NOT IN (0, 1, 2)
+     OR @MinPotentialMiB IS NULL
+     OR @MinPotentialMiB <= 0
+     OR @MinFragmentationPct IS NULL
+     OR @MinFragmentationPct NOT BETWEEN 0 AND 100
+     OR @MinStatsModifications IS NULL
+     OR @MinStatsModifications < 1
+     OR @MinStatsModificationPct IS NULL
+     OR @MinStatsModificationPct < 0
+     OR @LargeStatsModifications IS NULL
+     OR @LargeStatsModifications < @MinStatsModifications
   BEGIN;
     THROW 50202, 'Invalid assessment parameters.', 1;
   END;
@@ -433,6 +460,11 @@ BEGIN;
              MinLeafPages = @MinLeafPages,
              MaxPartitions = @MaxPartitions,
              TargetDensity = @TargetDensity,
+             MinPotentialMiB = @MinPotentialMiB,
+             MinFragmentationPct = @MinFragmentationPct,
+             MinStatsModifications = @MinStatsModifications,
+             MinStatsModificationPct = @MinStatsModificationPct,
+             LargeStatsModifications = @LargeStatsModifications,
              InventoryPartitions =
                (SELECT COUNT_BIG(*) FROM #AIMInventory),
              EligiblePartitions =
@@ -619,16 +651,16 @@ BEGIN;
     END;
     
     '/*
-      Screening thresholds identify opportunities for review, not
-      maintenance commands. Use the same absolute savings threshold
-      for reserve-aware savings and additional fill factor savings.
+      Apply caller-supplied screening thresholds to identify
+      opportunities for review, not maintenance commands.
+
+      Use the same absolute savings threshold for reserve-aware
+      savings and additional potential fill factor savings.
+
+      Physical candidates are evaluated per partition;
+      statistics candidates are evaluated independently.
     */
     + N'
-    DECLARE @MinPotentialMiB         decimal(19,2) = 128,
-            @MinFragmentationPct     decimal(5,2)  = 30,
-            @MinStatsModifications   bigint        = 1000,
-            @MinStatsModificationPct decimal(5,2)  = 5,
-            @LargeStatsModifications bigint         = 100000;
             
     ;WITH IndexCandidates AS
     (
@@ -820,7 +852,6 @@ BEGIN;
                 [Action];
     END;';
 
-
   /*
     Interpret this as a screening report. A full leaf scan might
     avoid roughly PotentialLeafPages page accesses; a singleton
@@ -832,27 +863,37 @@ BEGIN;
   */
 
   EXEC @exec @sql,
-       N'@ExpectedDatabaseID     int, 
-         @MinLeafPages           bigint,
-         @MaxPartitions          int, 
-         @SchemaName             sysname,
-         @TableName              sysname, 
-         @IndexName              sysname,
-         @TargetDensity          decimal(5,2), 
-         @ScanMode               varchar(8),
-         @AllowReadableSecondary bit, 
-         @IncludePhysicalStats   bit,
-         @OutputMode             int',
+       N'@ExpectedDatabaseID      int, 
+         @SchemaName              sysname,
+         @TableName               sysname, 
+         @IndexName               sysname,
+         @MinLeafPages            bigint,
+         @MaxPartitions           int, 
+         @TargetDensity           decimal(5,2), 
+         @ScanMode                varchar(8),
+         @OutputMode              int,
+         @IncludePhysicalStats    bit,
+         @AllowReadableSecondary  bit, 
+         @MinPotentialMiB         decimal(19,2),
+         @MinFragmentationPct     decimal(5,2),
+         @MinStatsModifications   bigint,
+         @MinStatsModificationPct decimal(28,2),
+         @LargeStatsModifications bigint',
          @DatabaseID,
-         @MinLeafPages,
-         @MaxPartitions,
          @SchemaName,
          @TableName,
          @IndexName,
+         @MinLeafPages,
+         @MaxPartitions,
          @TargetDensity,
          @ScanMode,
-         @AllowReadableSecondary,
+         @OutputMode,
          @IncludePhysicalStats,
-         @OutputMode;
+         @AllowReadableSecondary,
+         @MinPotentialMiB,
+         @MinFragmentationPct,
+         @MinStatsModifications,
+         @MinStatsModificationPct,
+         @LargeStatsModifications;
 END;
 GO
