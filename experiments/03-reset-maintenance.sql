@@ -3,6 +3,11 @@
 USE IndexDensityLab;
 GO
 
+IF DB_NAME() <> N'IndexDensityLab' OR @@TRANCOUNT <> 0
+BEGIN;
+  THROW 50001, 'Use the dedicated IndexDensityLab database.', 1;
+END;
+
 DROP TABLE IF EXISTS
      dbo.IDL_M_None,
      dbo.IDL_M_Stats,
