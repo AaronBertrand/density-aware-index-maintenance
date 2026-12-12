@@ -1,5 +1,10 @@
 /* 01-create-test-indexes.sql */
 
+IF DB_NAME() <> N'IndexDensityLab' OR @@TRANCOUNT <> 0
+BEGIN;
+  THROW 50001, 'Use the dedicated IndexDensityLab database.', 1;
+END;
+
 CREATE TABLE dbo.IDL_Seed
 (
   id int NOT NULL PRIMARY KEY CLUSTERED
@@ -201,11 +206,11 @@ BEGIN
   FETCH NEXT FROM @Variants INTO @Table;
 END;
 
-CLOSE @Variants; DEALLOCATE @Variants;</pre></div>
+CLOSE @Variants; DEALLOCATE @Variants;
 
-And then checked that the results came pretty close to my goals:
+/* Verify the resulting physical characteristics. */
 
-<pre lang="tsql">SELECT [table] = t.[name], 
+SELECT [table] = t.[name], 
        i.fill_factor, 
        depth       = ips.index_depth, 
        [rows]      = ips.record_count,
