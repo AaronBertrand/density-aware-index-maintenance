@@ -106,10 +106,12 @@ By default, the procedure returns four result sets:
 
 | # | Result set | What to look for |
 |---|---|---|
-| 1 | Collection coverage | Confirm the database, replica role, scope, selected partitions, measured partitions, and missing measurements. |
+| 1 | Collection coverage | Confirm the database, replica role, scope, screening thresholds, selected partitions, measured partitions, and missing measurements. |
 | 2 | Index assessment | Compare potential page savings with density, fragmentation, fill factor, and workload evidence. One row per selected index partition. |
 | 3 | Statistics assessment | Review index and column statistics independently of physical index size and layout. |
 | 4 | Review candidates | A shorter list of indexes and statistics that meet the current screening criteria. |
+
+The collection coverage result set also includes the screening thresholds used for that execution, so saved assessment results retain this context even when different thresholds are used for different databases or subsequent assessments.
 
 ### A quick cheat sheet
 
@@ -185,11 +187,11 @@ The estimates are approximate. Fill factor is not the same as achievable density
 | Parameter | Default | Description |
 |---|---|---|
 | `@DBName` | Required | Accessible, online user database on the local instance. |
-| `@MinLeafPages` | `1000` | Minimum metadata in-row leaf page count for inclusion in the index assessment. |
-| `@MaxPartitions` | `100` | Maximum eligible partitions selected, largest first. `NULL` removes the count limit. |
 | `@SchemaName` | `NULL` | Optional schema filter; also applies to statistics. |
 | `@TableName` | `NULL` | Optional table filter; also applies to statistics. |
 | `@IndexName` | `NULL` | Optional index name filter for the index assessment only. |
+| `@MinLeafPages` | `1000` | Minimum metadata in-row leaf page count for inclusion in the index assessment. |
+| `@MaxPartitions` | `100` | Maximum eligible partitions selected, largest first. `NULL` removes the count limit. |
 | `@TargetDensity` | `95.00` | Hypothetical density used to estimate savings (greater than 0 and at most 100). Not a recommended fill factor or maintenance threshold. |
 | `@ScanMode` | `'SAMPLED'` | `SAMPLED` or `DETAILED`. Sampled inspection can fall back to detailed inspection for smaller indexes or partitions. |
 | `@OutputMode` | `0` | `0`: all four result sets; `1`: append review candidates to a caller-created `#AIMActionOutput` table, with no result sets; `2`: return only review candidates. |
