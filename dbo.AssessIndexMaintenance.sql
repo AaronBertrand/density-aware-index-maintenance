@@ -29,6 +29,9 @@ AS
   Source:
   https://github.com/AaronBertrand/density-aware-index-maintenance/
 
+  Supporting post:
+  https://sqlblog.org/2026/12/14/death-to-defrag-long-live-defrag
+  
   Purpose:
     Identify index and statistics maintenance opportunities
     based on page density, fragmentation, workload activity,
