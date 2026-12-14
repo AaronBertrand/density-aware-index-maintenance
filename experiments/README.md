@@ -1,6 +1,6 @@
 # Index Density Lab
 
-These scripts accompany the blog post **Death to Defrag! Long Live Defrag!**. They are intended to help reproduce the experiments in the post and explore the relationships between page density, logical fragmentation, fill factor, statistics, and the cost and benefit of index maintenance.
+These scripts accompany the blog post [**Death to Defrag! Long Live Defrag!**](https://sqlblog.org/2026/12/14/death-to-defrag-long-live-defrag). They are intended to help reproduce the experiments in the post and explore the relationships between page density, logical fragmentation, fill factor, statistics, and the cost and benefit of index maintenance.
 
 You do not need to run these experiments to use `dbo.AssessIndexMaintenance`. See the [main repository README](../README.md) for installation and usage instructions.
 
