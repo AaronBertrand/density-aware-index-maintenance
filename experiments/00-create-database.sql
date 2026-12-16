@@ -4,12 +4,12 @@ USE [master];
 GO
 
 IF @@TRANCOUNT <> 0 OR (2 & @@OPTIONS) = 2
-BEGIN
+BEGIN;
   THROW 50000, 'Run this setup in autocommit mode.', 1;
 END;
 
 IF DB_ID(N'IndexDensityLab') IS NOT NULL
-BEGIN
+BEGIN;
   THROW 50000, 'IndexDensityLab already exists.', 1;
 END;
 
