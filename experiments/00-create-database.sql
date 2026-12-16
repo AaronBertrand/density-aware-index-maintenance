@@ -3,22 +3,35 @@
 USE [master];
 GO
 
-/* DROP DATABASE IF EXISTS IndexDensityLab; */
-GO
+IF @@TRANCOUNT <> 0 OR (2 & @@OPTIONS) = 2
+BEGIN
+  THROW 50000, 'Run this setup in autocommit mode.', 1;
+END;
 
-/* modify file locations and sizes if necessary */
-CREATE DATABASE IndexDensityLab
-    ON (name = 'IDL_Data', size = 16384MB, 
-        filegrowth = 1024MB, 
-        filename = 'E:\SQLData\IDL.mdf')
-   LOG ON (name = 'IDL_Log', size = 8192MB, 
-        filegrowth = 64MB, 
-        filename = 'F:\SQLLog\IDL.ldf');
-GO
+IF DB_ID(N'IndexDensityLab') IS NOT NULL
+BEGIN
+  THROW 50000, 'IndexDensityLab already exists.', 1;
+END;
 
-ALTER DATABASE IndexDensityLab SET COMPATIBILITY_LEVEL = 170;
-/* No initial full backup; effectively pseudo-simple recovery. */
-ALTER DATABASE IndexDensityLab SET RECOVERY FULL;
+BEGIN TRY
+  /* Modify file locations and sizes if necessary. */
+  EXEC sys.sp_executesql N'
+    CREATE DATABASE IndexDensityLab
+        ON ([name] = N''IDL_Data'', SIZE = 16384MB,
+            FILEGROWTH = 1024MB,
+            FILENAME = N''E:\SQLData\IDL.mdf'')
+    LOG ON ([name] = N''IDL_Log'', SIZE = 8192MB,
+            FILEGROWTH = 64MB,
+            FILENAME = N''F:\SQLLog\IDL.ldf'');';
 
-USE IndexDensityLab;
+  EXEC sys.sp_executesql N'
+    ALTER DATABASE IndexDensityLab
+      SET COMPATIBILITY_LEVEL = 170;
+
+    /* No initial full backup: effectively pseudo-simple. */
+    ALTER DATABASE IndexDensityLab SET RECOVERY FULL;';
+END TRY
+BEGIN CATCH
+  THROW;
+END CATCH;
 GO
