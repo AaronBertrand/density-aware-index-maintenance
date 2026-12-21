@@ -1,0 +1,2 @@
+# All SQL scripts in this repository are Transact-SQL.
+*.sql linguist-language=TSQL
