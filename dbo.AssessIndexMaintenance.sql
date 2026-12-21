@@ -7,7 +7,7 @@ CREATE OR ALTER PROCEDURE dbo.AssessIndexMaintenance
   @SchemaName              sysname      = NULL,
   @TableName               sysname      = NULL,
   @IndexName               sysname      = NULL, 
-  @MinLeafPages            bigint = 1000,   /* collection "budget"   */
+  @MinLeafPages            bigint = 1000,   /* minimum leaf pages   */
   @MaxPartitions           int    = 100,    /* NULL = all partitions */
   @TargetDensity           decimal(5,2) = 95.00,     /* hypothetical */
   @ScanMode                varchar(8)   = 'SAMPLED', /* or DETAILED  */
@@ -19,11 +19,16 @@ CREATE OR ALTER PROCEDURE dbo.AssessIndexMaintenance
   @MinFragmentationPct     decimal(5,2)  = 30,
   @MinStatsModifications   bigint        = 1000,
   @MinStatsModificationPct decimal(28,2) = 5,
-  @LargeStatsModifications bigint        = 100000
+  @LargeStatsModifications bigint        = 100000,
+  /* Physical inspection guardrails; NULL = no corresponding limit */
+  @MaxInspectionPages          bigint = 1000000,
+  @MaxPartitionInspectionPages bigint = 250000,
+  @MaxCollectionSeconds        int    = 60,
+  @AllowScanModeDowngrade       bit    = 0
 AS
 /*
   AssessIndexMaintenance
-  Version: 0.1.1
+  Version: 0.1.2
   Author:  Aaron Bertrand
 
   Source:
@@ -52,8 +57,11 @@ AS
   Assessment only: no index maintenance DDL, statistics updates,
   or cache flushes.
 
-  Collection limits determine which partitions are inspected. Target 
-  density is a hypothetical packing assumption.
+  Scope limits select partitions by in-row leaf pages. Inspection
+  budgets account for all allocation units and the requested mode.
+  Budgets estimate pages inspected, not actual I/O. The time limit
+  is checked between calls and cannot interrupt an active call.
+  Target density is a hypothetical packing assumption.
 
   Screening thresholds are configurable and determine which objects 
   appear in the review candidate list. They do not determine whether 
@@ -66,7 +74,8 @@ AS
   Physical inspection is a workload; scope the request and schedule
   appropriately.
   
-  SAMPLED can use DETAILED for indexes/partitions under 10,000 pages.
+  SAMPLED uses allocation-unit-specific sampling; small units can
+  be inspected in full. DETAILED can be downgraded only by opt-in.
   Usage counters are index-wide; operational counters are partition-
   level.
   
@@ -88,6 +97,8 @@ BEGIN;
       'Run in autocommit mode with IMPLICIT_TRANSACTIONS OFF.', 1;
   END;
 
+  SET @ScanMode = UPPER(@ScanMode);
+
   IF @MinLeafPages IS NULL OR @MinLeafPages < 1
      OR (@MaxPartitions IS NOT NULL AND @MaxPartitions < 1)
      OR @TargetDensity IS NULL
@@ -107,6 +118,10 @@ BEGIN;
      OR @MinStatsModificationPct < 0
      OR @LargeStatsModifications IS NULL
      OR @LargeStatsModifications < @MinStatsModifications
+     OR @MaxInspectionPages < 1
+     OR @MaxPartitionInspectionPages < 1
+     OR @MaxCollectionSeconds < 1
+     OR @AllowScanModeDowngrade IS NULL
   BEGIN;
     THROW 50202, 'Invalid assessment parameters.', 1;
   END;
@@ -225,6 +240,10 @@ BEGIN;
            PartitionCount = COUNT(*) OVER
              (PARTITION BY t.[object_id], i.index_id),
            MetadataLeafPages = ps.in_row_data_page_count,
+           MetadataInRowUsedPages = ps.in_row_used_page_count,
+           MetadataLOBPages = ps.lob_used_page_count,
+           MetadataRowOverflowPages = ps.row_overflow_used_page_count,
+           MetadataTotalUsedPages = ps.used_page_count,
            MetadataRows = ps.row_count
       INTO #AIMInventory
       FROM sys.tables AS t
@@ -262,6 +281,22 @@ BEGIN;
                 partition_number
     )
     SELECT c.*,
+           EstimatedSampledPages =
+             MetadataInRowUsedPages - MetadataLeafPages
+             + CASE WHEN MetadataLeafPages < 10000
+                 THEN MetadataLeafPages
+                 ELSE (MetadataLeafPages + 99) / 100 END
+             + CASE WHEN MetadataLOBPages < 10000
+                 THEN MetadataLOBPages
+                 ELSE (MetadataLOBPages + 99) / 100 END
+             + CASE WHEN MetadataRowOverflowPages < 10000
+                 THEN MetadataRowOverflowPages
+                 ELSE (MetadataRowOverflowPages + 99) / 100 END,
+           InspectionStatus = CONVERT(varchar(40), CASE
+             WHEN @IncludePhysicalStats = 0 THEN ''NOT REQUESTED''
+             ELSE ''UNAVAILABLE'' END),
+           ScanModeUsed = CONVERT(varchar(8), NULL),
+           ChargedInspectionPages = CONVERT(bigint, NULL),
            UsageRowPresent = CONVERT(bit, CASE
              WHEN u.index_id IS NULL THEN 0 ELSE 1 END),
            u.user_seeks, 
@@ -300,6 +335,9 @@ BEGIN;
      OUTER APPLY sys.dm_db_stats_properties
            (c.[object_id], c.index_id) AS sp;
 
+    CREATE UNIQUE CLUSTERED INDEX IX_AIMScope_PartitionID
+      ON #AIMScope(partition_id);
+
     CREATE TABLE #AIMPhysical
     (
       [object_id]       int NOT NULL,
@@ -320,63 +358,126 @@ BEGIN;
       index maintenance during collection.
     */
     +N'
+    DECLARE @ChargedPages bigint = 0,
+            @PhysicalStartedUTC datetime2(7) = NULL,
+            @PhysicalFinishedUTC datetime2(7) = NULL,
+            @DeadlineUTC datetime2(7) = NULL;
+
     IF @IncludePhysicalStats = 1
-    BEGIN
-      DECLARE @ObjectID    int,
-              @IndexID     int,
-              @Partition   int,
-              @PartitionID bigint;
+    BEGIN;
+      SET @PhysicalStartedUTC = SYSUTCDATETIME();
+      SET @DeadlineUTC = DATEADD(SECOND, @MaxCollectionSeconds,
+                                 @PhysicalStartedUTC);
+
+      DECLARE @ObjectID int,
+              @IndexID int,
+              @Partition int,
+              @PartitionID bigint,
+              @DetailedPages bigint,
+              @SampledPages bigint,
+              @Cost bigint,
+              @Mode varchar(8),
+              @InspectionStatus varchar(40),
+              @ChargedForPartition bigint;
 
       DECLARE @physical_scope CURSOR;
-      
-      SET @physical_scope = cursor LOCAL FAST_FORWARD FOR
-        SELECT [object_id], index_id, partition_number, partition_id
+
+      SET @physical_scope = CURSOR LOCAL FAST_FORWARD FOR
+        SELECT [object_id], [index_id], partition_number,
+               partition_id, MetadataTotalUsedPages,
+               EstimatedSampledPages
           FROM #AIMScope
          ORDER BY MetadataLeafPages DESC,
                   [object_id],
-                  index_id, 
+                  [index_id],
                   partition_number;
 
       OPEN @physical_scope;
 
       FETCH NEXT FROM @physical_scope
-        INTO @ObjectID, @IndexID, @Partition, @PartitionID;
+        INTO @ObjectID, @IndexID, @Partition, @PartitionID,
+             @DetailedPages, @SampledPages;
 
       WHILE @@FETCH_STATUS = 0
-      BEGIN
-        IF EXISTS
+      BEGIN;
+        SET @Mode = @ScanMode;
+        SET @Cost = CASE @Mode WHEN ''DETAILED''
+          THEN @DetailedPages ELSE @SampledPages END;
+        SET @InspectionStatus = ''UNAVAILABLE'';
+        SET @ChargedForPartition = NULL;
+
+        IF @Mode = ''DETAILED'' AND @AllowScanModeDowngrade = 1
+           AND (@Cost > @MaxPartitionInspectionPages
+                OR @Cost > @MaxInspectionPages - @ChargedPages)
+        BEGIN;
+          SET @Mode = ''SAMPLED'';
+          SET @Cost = @SampledPages;
+        END;
+
+        IF SYSUTCDATETIME() >= @DeadlineUTC
+        BEGIN;
+          SET @InspectionStatus = ''SKIPPED - TIME LIMIT'';
+        END;
+        ELSE IF @Cost > @MaxPartitionInspectionPages
+        BEGIN;
+          SET @InspectionStatus = ''SKIPPED - PARTITION BUDGET'';
+        END;
+        ELSE IF @Cost > @MaxInspectionPages - @ChargedPages
+        BEGIN;
+          SET @InspectionStatus = ''SKIPPED - COLLECTION BUDGET'';
+        END;
+        ELSE IF EXISTS
         (
           SELECT 1 FROM sys.partitions
            WHERE [object_id] = @ObjectID
-             AND index_id = @IndexID
+             AND [index_id] = @IndexID
              AND partition_number = @Partition
              AND partition_id = @PartitionID
         )
-        BEGIN
-          INSERT #AIMPhysical
-          SELECT @ObjectID, 
-                 @IndexID, 
-                 @Partition,
-                 ips.page_count,
-                 ips.avg_page_space_used_in_percent,
-                 ips.avg_fragmentation_in_percent,
-                 ips.avg_fragment_size_in_pages,
-                 ips.index_depth,
-                 ips.ghost_record_count,
-                 sysutcdatetime()
-            FROM sys.dm_db_index_physical_stats
-                 (DB_ID(), @ObjectID, @IndexID,
-                  @Partition, @ScanMode) AS ips
-           WHERE ips.index_level = 0
-             AND ips.alloc_unit_type_desc = N''IN_ROW_DATA'';
+        BEGIN;
+          IF SYSUTCDATETIME() >= @DeadlineUTC
+          BEGIN;
+            SET @InspectionStatus = ''SKIPPED - TIME LIMIT'';
+          END;
+          ELSE
+          BEGIN;
+            SET @ChargedPages += @Cost;
+            SET @ChargedForPartition = @Cost;
+
+            INSERT #AIMPhysical
+            SELECT @ObjectID,
+                   @IndexID,
+                   @Partition,
+                   ips.page_count,
+                   ips.avg_page_space_used_in_percent,
+                   ips.avg_fragmentation_in_percent,
+                   ips.avg_fragment_size_in_pages,
+                   ips.index_depth,
+                   ips.ghost_record_count,
+                   SYSUTCDATETIME()
+              FROM sys.dm_db_index_physical_stats
+                   (DB_ID(), @ObjectID, @IndexID,
+                    @Partition, @Mode) AS ips
+             WHERE ips.index_level = 0
+               AND ips.alloc_unit_type_desc = N''IN_ROW_DATA'';
+          END;
         END;
 
+        UPDATE #AIMScope
+           SET InspectionStatus = @InspectionStatus,
+               ScanModeUsed = CASE WHEN @ChargedForPartition
+                 IS NOT NULL THEN @Mode END,
+               ChargedInspectionPages = @ChargedForPartition
+         WHERE partition_id = @PartitionID;
+
         FETCH NEXT FROM @physical_scope
-          INTO @ObjectID, @IndexID, @Partition, @PartitionID;
+          INTO @ObjectID, @IndexID, @Partition, @PartitionID,
+               @DetailedPages, @SampledPages;
       END;
 
       CLOSE @physical_scope;
       DEALLOCATE @physical_scope;
+      SET @PhysicalFinishedUTC = SYSUTCDATETIME();
     END;
 
     '/*
@@ -406,6 +507,12 @@ BEGIN;
              p.Depth, 
              p.GhostRecords,
              p.InspectedUTC,
+             PhysicalStatsStatus = CASE
+               WHEN c.InspectionStatus <> ''UNAVAILABLE''
+                 THEN c.InspectionStatus
+               WHEN p.LeafPages IS NOT NULL AND p.Density IS NOT NULL
+                 THEN ''COLLECTED''
+               ELSE ''UNAVAILABLE'' END,
              TargetDensity = @TargetDensity,
              ReserveTargetDensity = CONVERT(decimal(5,2), CASE
                WHEN c.EffectiveFillFactor < @TargetDensity
@@ -453,9 +560,7 @@ BEGIN;
              DatabaseUpdateability =
                DATABASEPROPERTYEX(DB_NAME(), ''Updateability''),
              CaptureUTC = @CaptureUTC,
-             PhysicalFinishedUTC = CASE
-               WHEN @IncludePhysicalStats = 1 THEN SYSUTCDATETIME()
-               END,
+             PhysicalFinishedUTC = @PhysicalFinishedUTC,
              ServerStartTime = @Started,
              PhysicalStatsRequested = @IncludePhysicalStats,
              ScanModeRequested = CASE
@@ -481,7 +586,32 @@ BEGIN;
                WHEN @IncludePhysicalStats = 1 THEN
                  (SELECT COUNT_BIG(*) FROM #AIMAssessment
                    WHERE LeafPages IS NULL OR Density IS NULL)
-               END;
+               END,
+             MaxInspectionPages = @MaxInspectionPages,
+             MaxPartitionInspectionPages = @MaxPartitionInspectionPages,
+             MaxCollectionSeconds = @MaxCollectionSeconds,
+             AllowScanModeDowngrade = @AllowScanModeDowngrade,
+             PhysicalStartedUTC = @PhysicalStartedUTC,
+             ChargedInspectionPages = @ChargedPages,
+             ChargedInspectionMiB = CONVERT(decimal(19,2),
+               @ChargedPages / 128.0),
+             AttemptedPartitions = (SELECT COUNT_BIG(*)
+               FROM #AIMAssessment WHERE ScanModeUsed IS NOT NULL),
+             DowngradedPartitions = (SELECT COUNT_BIG(*)
+               FROM #AIMAssessment WHERE @ScanMode = ''DETAILED''
+                 AND ScanModeUsed = ''SAMPLED''),
+             SkippedPartitionBudget = (SELECT COUNT_BIG(*)
+               FROM #AIMAssessment WHERE PhysicalStatsStatus =
+                 ''SKIPPED - PARTITION BUDGET''),
+             SkippedCollectionBudget = (SELECT COUNT_BIG(*)
+               FROM #AIMAssessment WHERE PhysicalStatsStatus =
+                 ''SKIPPED - COLLECTION BUDGET''),
+             SkippedTimeLimit = (SELECT COUNT_BIG(*)
+               FROM #AIMAssessment WHERE PhysicalStatsStatus =
+                 ''SKIPPED - TIME LIMIT''),
+             UnavailablePartitions = (SELECT COUNT_BIG(*)
+               FROM #AIMAssessment WHERE PhysicalStatsStatus =
+                 ''UNAVAILABLE'');
     END;
 
     '/*
@@ -567,13 +697,27 @@ BEGIN;
              StatsNoRecompute, 
              StatsIsIncremental, 
              InspectedUTC,
-             PhysicalStatsStatus = CASE
-               WHEN @IncludePhysicalStats = 0 THEN ''NOT REQUESTED''
-               WHEN LeafPages IS NULL OR Density IS NULL
-                 THEN ''UNAVAILABLE''
-               ELSE ''COLLECTED'' END,
-             [object_id], 
-             index_id
+             PhysicalStatsStatus,
+             [object_id],
+             index_id,
+             MetadataInRowUsedPages,
+             MetadataInRowUsedMiB = CONVERT(decimal(19,2),
+               MetadataInRowUsedPages / 128.0),
+             MetadataLOBPages,
+             MetadataLOBMiB = CONVERT(decimal(19,2),
+               MetadataLOBPages / 128.0),
+             MetadataRowOverflowPages,
+             MetadataRowOverflowMiB = CONVERT(decimal(19,2),
+               MetadataRowOverflowPages / 128.0),
+             MetadataTotalUsedPages,
+             MetadataTotalUsedMiB = CONVERT(decimal(19,2),
+               MetadataTotalUsedPages / 128.0),
+             EstimatedSampledPages,
+             EstimatedRequestedInspectionPages = CASE @ScanMode
+               WHEN ''DETAILED'' THEN MetadataTotalUsedPages
+               ELSE EstimatedSampledPages END,
+             ScanModeUsed,
+             ChargedInspectionPages
         FROM #AIMAssessment
        ORDER BY PotentialLeafPages DESC,
                 COALESCE(LeafPages, MetadataLeafPages) DESC,
@@ -698,7 +842,7 @@ BEGIN;
                THEN ''Low density and fragmentation''
                WHEN DensityCandidate = 1
                THEN ''Low page density''
-               ELSE ''Fragmentation with range scans'' END,
+               ELSE ''Fragmentation; validate I/O impact'' END,
              [FillFactor],
              Density = CONVERT(decimal(6,2), Density),
              Fragmentation = CONVERT(decimal(6,2),
@@ -792,9 +936,18 @@ BEGIN;
       INTO #AIMActions
       FROM Candidates;
 
-    IF @OutputMode = 1
-    BEGIN;
-      INSERT #AIMActionOutput
+     IF @OutputMode IN (1, 2) AND EXISTS
+     (
+       SELECT 1 FROM #AIMAssessment
+        WHERE PhysicalStatsStatus LIKE ''SKIPPED - %''
+     )
+     BEGIN;
+       RAISERROR(''AIM: inspections skipped; see output mode 0.'',
+                 10, 1) WITH NOWAIT;
+     END;
+     IF @OutputMode = 1
+     BEGIN;
+       INSERT #AIMActionOutput
       (
         ServerName,
         DatabaseName,
@@ -881,7 +1034,11 @@ BEGIN;
          @MinFragmentationPct     decimal(5,2),
          @MinStatsModifications   bigint,
          @MinStatsModificationPct decimal(28,2),
-         @LargeStatsModifications bigint',
+         @LargeStatsModifications bigint,
+         @MaxInspectionPages bigint,
+         @MaxPartitionInspectionPages bigint,
+         @MaxCollectionSeconds int,
+         @AllowScanModeDowngrade bit',
          @DatabaseID,
          @SchemaName,
          @TableName,
@@ -897,6 +1054,10 @@ BEGIN;
          @MinFragmentationPct,
          @MinStatsModifications,
          @MinStatsModificationPct,
-         @LargeStatsModifications;
+         @LargeStatsModifications,
+         @MaxInspectionPages,
+         @MaxPartitionInspectionPages,
+         @MaxCollectionSeconds,
+         @AllowScanModeDowngrade;
 END;
 GO

@@ -2,7 +2,7 @@
 
 **Assess the potential benefit of index maintenance before spending resources on it.**
 
-Current procedure version: **0.1.1**.
+Current procedure version: **0.1.2**.
 
 For years, index maintenance jobs have relied on logical fragmentation thresholds to decide when to reorganize or rebuild an index. Fragmentation is worth considering, but so are page density, fill factor, the workload accessing the index, and the currency of its statistics.
 
@@ -25,12 +25,12 @@ EXEC DBMaintenance.dbo.AssessIndexMaintenance
 
 You only need one installation per instance. The procedure executes in the context of the specified target database, under the caller's permissions.
 
-By default, it selects the 100 largest eligible index partitions with at least 1,000 in-row leaf pages, using `SAMPLED` physical inspection. These are **collection limits, not maintenance thresholds**. The statistics report is not subject to these size or partition-count limits.
+By default, it selects the 100 largest eligible index partitions with at least 1,000 in-row leaf pages, using `SAMPLED` physical inspection. Physical inspection is also subject to estimated page budgets and an elapsed-time guardrail. These are **collection limits, not maintenance thresholds**. The statistics report is independent of all these limits.
 
 The screening thresholds used to identify review candidates are also configurable. Changing them affects which objects appear in the condensed review list, not which partitions are inspected or how potential page savings are calculated.
 
 > [!IMPORTANT]
-> Physical inspection consumes CPU and I/O, can acquire locks, and can affect other workloads. Start with a small scope on a busy system. A limit of 100 partitions does not impose a limit on the number of pages read or the duration of collection.
+> Physical inspection consumes CPU and I/O, can acquire locks, and can affect other workloads. Start with a small scope on a busy system. The inspection budgets are estimates, not hard I/O limits. The elapsed-time guardrail cannot interrupt an inspection already in progress.
 
 ### Just show me what needs attention
 
@@ -70,6 +70,43 @@ EXEC DBMaintenance.dbo.AssessIndexMaintenance
 ```
 
 Add `@IndexName` to narrow the index assessment further. The independent statistics report still includes statistics for the specified schema/table scope.
+
+### Limit the cost of physical inspection
+
+Selection still prioritizes in-row leaf pages, but the cost of inspecting a partition includes its in-row, LOB, and row-overflow allocation units. Filtering the output of `sys.dm_db_index_physical_stats` to in-row leaf pages does not prevent the function from inspecting other allocation units.
+
+```sql
+EXEC DBMaintenance.dbo.AssessIndexMaintenance
+    @DBName = N'YourDatabase',
+    @ScanMode = 'DETAILED',
+    @MaxInspectionPages = 100000,
+    @MaxPartitionInspectionPages = 20000,
+    @MaxCollectionSeconds = 30,
+    @AllowScanModeDowngrade = 1;
+```
+
+The example allows approximately 781 MiB of estimated page inspection in total and 156 MiB per partition, and allows an individual call to use SAMPLED instead of DETAILED if the detailed estimate would exceed either budget. The values are illustrative. By default, downgrades are disabled; an unaffordable partition is skipped and later partitions can still be considered.
+
+The cost model uses metadata from `sys.dm_db_partition_stats`:
+
+- **DETAILED:** total used pages across all allocation units.
+- **SAMPLED:** all estimated nonleaf/overhead in-row pages, plus the estimated leaf sample, plus independent LOB and row-overflow samples. For each unit, the estimate uses all relevant pages below 10,000 and rounds 1% up otherwise.
+
+The sampling model follows the [documented scanning modes](https://learn.microsoft.com/en-us/sql/relational-databases/system-dynamic-management-views/sys-dm-db-index-physical-stats-transact-sql#scanning-modes) of the physical-stats function. It does not predict exact physical or logical reads, read-ahead, repeated page visits, CPU, or locking. Metadata can also change after inventory. The procedure charges the estimate when a call is initiated, even if no usable measurement is returned. Skips do not consume the budget.
+
+The default cumulative and per-partition budgets are 1,000,000 and 250,000 estimated pages respectively (about 7,812.5 and 1,953.1 MiB of page equivalents). The default 60-second time limit begins at the start of the physical inspection phase. It prevents initiating additional calls once reached; it is not a timeout for an individual call or for the entire procedure. Metadata, workload, and statistics collection are outside these guards.
+
+Set any of the three limits to `NULL` to disable that limit. To restore the unrestricted inspection behavior of 0.1.1 (subject to the existing scope controls):
+
+```sql
+EXEC DBMaintenance.dbo.AssessIndexMaintenance
+    @DBName = N'YourDatabase',
+    @MaxInspectionPages = NULL,
+    @MaxPartitionInspectionPages = NULL,
+    @MaxCollectionSeconds = NULL;
+```
+
+Use this only after considering the inspection workload. The new defaults may result in fewer physical measurements than 0.1.1, without changing the selected metadata scope or the independent statistics assessment.
 
 ### Skip physical inspection
 
@@ -113,6 +150,10 @@ By default, the procedure returns four result sets:
 
 The collection coverage result set also includes the screening thresholds used for that execution, so saved assessment results retain this context even when different thresholds are used for different databases or subsequent assessments.
 
+The new diagnostic columns are appended to the first two result sets; existing column positions are retained. Coverage also reports the configured inspection limits, estimated pages charged, attempted and downgraded partitions, and counts skipped for each guardrail. The detailed index assessment exposes metadata page counts and MiB for all allocation units, the requested-mode estimate, the sampled estimate, the mode actually passed to the function (`ScanModeUsed`), and the estimate charged for each attempted call. `ScanModeUsed` is the argument passed, not a claim about the function's internal sampling rate.
+
+`PhysicalStatsStatus` distinguishes `COLLECTED`, `NOT REQUESTED`, `UNAVAILABLE`, `SKIPPED - PARTITION BUDGET`, `SKIPPED - COLLECTION BUDGET`, and `SKIPPED - TIME LIMIT`. Skipped partitions remain in the detailed assessment with unavailable physical measurements and cannot generate physical maintenance or fill factor review candidates. Statistics can still qualify independently. In modes 1 and 2, a severity-10 informational message reports budget/time skips without changing the review output schema. Use mode 0 to diagnose incomplete coverage.
+
 ### A quick cheat sheet
 
 | What you see | What to consider |
@@ -152,6 +193,8 @@ The physical maintenance and fill factor screening criteria are evaluated per se
 Both percentages use the current measured leaf page count as the denominator. Use the detailed index assessment to see both packing scenarios together.
 
 A fill factor review does not imply that free space is unnecessary or that the fill factor should be increased. The rule identifies opportunities to investigate targeting higher density; it does not identify every index that might benefit from a lower fill factor. Consider insert patterns, row expansion, page splits, and the persistence of any maintenance benefits. Also note that counters can reset or be unavailable, and a scan counter does not quantify the number of pages accessed.
+
+Logical fragmentation is not a measurement of physical locality or actual I/O efficiency. An index whose leaf pages are contiguous in reverse key order can report nearly 100% fragmentation without necessarily suffering inefficient physical reads. The fragmentation-only reason (`Fragmentation; validate I/O impact`) identifies a candidate for investigation, not a rebuild recommendation. A positive range-scan counter does not establish scan size, physical reads, or their cost. Validate the workload and storage behavior before acting. See [issue #1](https://github.com/AaronBertrand/density-aware-index-maintenance/issues/1) for a reproduction.
 
 The screening criteria are intended to reduce the amount of output to review; they are not replacements for traditional fragmentation-based maintenance thresholds.
 
@@ -193,7 +236,7 @@ The estimates are approximate. Fill factor is not the same as achievable density
 | `@MinLeafPages` | `1000` | Minimum metadata in-row leaf page count for inclusion in the index assessment. |
 | `@MaxPartitions` | `100` | Maximum eligible partitions selected, largest first. `NULL` removes the count limit. |
 | `@TargetDensity` | `95.00` | Hypothetical density used to estimate savings (greater than 0 and at most 100). Not a recommended fill factor or maintenance threshold. |
-| `@ScanMode` | `'SAMPLED'` | `SAMPLED` or `DETAILED`. Sampled inspection can fall back to detailed inspection for smaller indexes or partitions. |
+| `@ScanMode` | `'SAMPLED'` | `SAMPLED` or `DETAILED`. Smaller allocation units can be scanned in full even when sampling is requested. |
 | `@OutputMode` | `0` | `0`: all four result sets; `1`: append review candidates to a caller-created `#AIMActionOutput` table, with no result sets; `2`: return only review candidates. |
 | `@IncludePhysicalStats` | `1` | Set to `0` to skip physical inspection. Metadata, workload counters, and statistics are still collected within their respective scopes. |
 | `@AllowReadableSecondary` | `0` | Set to `1` to permit physical inspection on a readable AG secondary. Not required when physical inspection is disabled. |
@@ -202,6 +245,12 @@ The estimates are approximate. Fill factor is not the same as achievable density
 | `@MinStatsModifications` | `1000` | Minimum modification count required for any statistics review candidate. |
 | `@MinStatsModificationPct` | `5` | Modification percentage threshold for statistics review, relative to the row count at the last statistics update. |
 | `@LargeStatsModifications` | `100000` | Absolute modification count threshold for statistics review regardless of modification percentage, subject to `@MinStatsModifications`. |
+| `@MaxInspectionPages` | `1000000` | Cumulative estimated physical inspection pages, including all allocation units; `NULL` removes this limit. |
+| `@MaxPartitionInspectionPages` | `250000` | Maximum estimated inspection pages per partition; `NULL` removes this limit. |
+| `@MaxCollectionSeconds` | `60` | Stop starting physical inspections after this many seconds in the physical phase; `NULL` removes this limit. |
+| `@AllowScanModeDowngrade` | `0` | Allow DETAILED to use SAMPLED for a partition when the requested mode exceeds either page budget. |
+
+Page and time limits must be positive or `NULL`. The downgrade flag cannot be `NULL`.
 
 The parameters serve different purposes: collection limits and filters determine the scope of the assessment; `@TargetDensity` defines a hypothetical packing assumption; and the five screening thresholds determine which objects qualify for the review candidate list. None of these parameters instructs the procedure to perform maintenance.
 
@@ -230,7 +279,7 @@ See the Microsoft documentation for [physical stats](https://learn.microsoft.com
 
 - The index assessment is limited to in-row leaf pages of enabled, disk-based rowstore clustered and nonclustered indexes on user tables. It does not assess heaps, columnstore indexes, indexed views, memory-optimized indexes, or LOB/row-overflow compaction. The independent statistics report can include statistics on disk-based user tables outside the physical assessment scope.
 - Metadata leaf counts are used to select the largest eligible partitions before inspection. The selected partitions are not necessarily those offering the greatest potential savings across the database.
-- `SAMPLED` measurements are estimates; smaller objects can be inspected in detail even when sampling was requested. Avoid concurrent schema changes and index maintenance during collection where possible. The reports are not a transactionally consistent snapshot.
+- `SAMPLED` measurements are estimates; allocation units below the sampling threshold can be inspected in full even when sampling was requested. Avoid concurrent schema changes and index maintenance during collection where possible. The reports are not a transactionally consistent snapshot.
 - Index usage counters and index statistics properties repeat across partitions; do not sum them across partitions. Operational counters are partition-specific and can have different reset lifetimes. Server startup time is context, not proof of when every counter began accumulating.
 - The counters report activity, not necessarily its cost. Collect observations over representative intervals and account for resets. Missing usage counters do not establish inactivity. `leaf_allocation_count` is intentionally omitted because it did not behave as expected in the supporting experiments.
 - Statistics modification counts concern changes to the leading statistics column, not necessarily distinct rows modified. Low sampling percentages or high modification counts do not prove inaccurate estimates. Incremental statistics are reported at the statistics-object level, not per partition. Temporary statistics are identified in the detailed statistics report.
@@ -242,6 +291,24 @@ The scripts used in the supporting article are available in the [experiments](ex
 
 You do not need to run these experiments to use the assessment procedure. They are intended for dedicated test environments, not production systems.
 
+### Inspection overhead (issue #1)
+
+The [inspection guardrail tests](experiments/test_issue_1.sql) and
+[inspection cost experiment](experiments/test_inspection_cost.sql)
+cover in-row, LOB, and row-overflow allocations. See the
+[results and reproduction instructions](experiments/inspection-cost-results.md).
+
+In a SQL Server 2025 lab, the estimated page costs were within 2% of
+observed logical reads and within 1% of cold-buffer-pool physical page
+reads and data file read volume. For the LOB-heavy test table, SAMPLED
+inspection reduced average cold-cache data file read volume from 321.82 MiB
+to 12.45 MiB (96.1%) and elapsed time from 930.92 ms to 51.30 ms
+(94.5%), with identical reported in-row density and fragmentation.
+These results describe this lab, not a guaranteed accuracy bound or
+performance improvement. Cold-cache testing requires explicit opt-in
+and an isolated instance because it flushes clean buffers instance-wide.
+
+
 ## Where this is going
 
 The objective is not to replace [Ola Hallengren's SQL Server Maintenance Solution](https://ola.hallengren.com/). `IndexOptimize` already provides a great deal of useful maintenance execution logic.
@@ -249,6 +316,15 @@ The objective is not to replace [Ola Hallengren's SQL Server Maintenance Solutio
 The next step is to develop a wrapper that consumes the assessment, consolidates potentially overlapping review candidates, and decides which indexes and statistics warrant attention and what to ask `IndexOptimize` to do. That work will be covered separately, using real-world examples in addition to the controlled experiments behind this procedure.
 
 ## Version history
+
+### 0.1.2
+
+- Added allocation-unit page counts and estimated per-partition and cumulative physical inspection budgets, including LOB and row-overflow pages.
+- Added a between-call elapsed-time guardrail and opt-in DETAILED-to-SAMPLED downgrade.
+- Added collection coverage and per-partition skip diagnostics; retained the review output column contract and screening logic.
+- Clarified the fragmentation-only review reason and the limitations of logical fragmentation as a proxy for physical I/O efficiency.
+- Added finite default physical inspection limits; set the three new limits to `NULL` to recover the previous behavior.
+- Thanks to Erik Darling for the reproduction and feedback in [issue #1](https://github.com/AaronBertrand/density-aware-index-maintenance/issues/1).
 
 ### 0.1.1
 
